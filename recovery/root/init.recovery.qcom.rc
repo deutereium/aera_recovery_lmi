@@ -1,0 +1,89 @@
+# Copyright (c) 2009-2012, 2014-2015, The Linux Foundation. All rights reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions are met:
+#     * Redistributions of source code must retain the above copyright
+#       notice, this list of conditions and the following disclaimer.
+#     * Redistributions in binary form must reproduce the above copyright
+#       notice, this list of conditions and the following disclaimer in the
+#       documentation and/or other materials provided with the distribution.
+#     * Neither the name of The Linux Foundation nor
+#       the names of its contributors may be used to endorse or promote
+#       products derived from this software without specific prior written
+#       permission.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+# NON-INFRINGEMENT ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+# CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+# EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+# PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
+# OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+# WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+# OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
+# ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+#
+
+import /init.recovery.qcom_decrypt.rc
+import /init.recovery.wifi.rc
+
+service unified-script /system/bin/unified-script.sh
+    user root
+    group root
+    disabled
+    oneshot
+    seclabel u:r:recovery:s0
+
+service vibrator-service /vendor/bin/vendor.qti.hardware.vibrator@1.2-service
+    class hal
+    user system
+    group system input
+    disabled
+    seclabel u:r:recovery:s0
+
+on init
+    setprop prepdecrypt.setpatch true
+    setprop sys.usb.config adb
+    # Create location for fs_mgr to store abbreviated output from filesystem
+    # checker programs.
+    mkdir /dev/fscklogs 0770 root system
+
+on boot
+    setprop sys.usb.config adb
+    # Fastbootd waits for the declared Health HAL before opening USB.
+    start health-hal-2-1
+    start vibrator-service
+    chmod 0777 /system/bin/unified-script.sh
+    start unified-script
+
+on fs
+    wait /dev/block/platform/soc/${ro.boot.bootdevice}
+    symlink /dev/block/platform/soc/${ro.boot.bootdevice} /dev/block/bootdevice
+    wait /dev/block/bootdevice/by-name/persist
+    wait /dev/block/bootdevice/by-name/modem
+    mkdir /mnt/vendor/persist 0755 root root
+    mkdir /mnt/modem_firmware 0755 root root
+    mkdir /vendor/firmware_mnt 0755 root root
+    mkdir /firmware 0755 root root
+    mount ext4 /dev/block/bootdevice/by-name/persist /mnt/vendor/persist noatime
+    mount vfat /dev/block/bootdevice/by-name/modem /vendor/firmware_mnt ro
+    mount none /vendor/firmware_mnt/image /mnt/modem_firmware bind rec
+    symlink /vendor/firmware_mnt/image /firmware/image
+    # Some Qualcomm WLAN stacks expect wlan_mac.bin in the firmware directory.
+    symlink /mnt/vendor/persist/wlan_mac.bin /vendor/firmware/wlan_mac.bin
+
+    # ueventd is started before recovery's fs action. Restart it after the
+    # installed firmware partitions are mounted so its private mount namespace
+    # can service modem and WLAN firmware requests from those paths.
+    stop ueventd
+    exec u:r:recovery:s0 root root -- /system/bin/sleep 2
+    start ueventd
+    exec u:r:recovery:s0 root root -- /system/bin/sleep 2
+
+    # WLAN probe waits for IPC Router security configuration.
+    start aera-irsc-util
+
+    # Set fscklog permission
+    chown root system /dev/fscklogs/log
+    chmod 0770 /dev/fscklogs/log
