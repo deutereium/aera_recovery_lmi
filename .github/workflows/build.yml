@@ -133,6 +133,110 @@ jobs:
           done
           wait "$build_pid"
 
+      - name: Fit gzip ramdisk under 40MiB
+        run: |
+          python3 - <<'PY'
+          import gzip
+          import struct
+          from pathlib import Path
+
+          out = Path("aera/out/target/product/lmi")
+          targets = sorted(out.glob("AERA*.img"))
+          if not targets:
+              raise SystemExit("no AERA image found")
+          if (out / "recovery.img").exists():
+              targets.append(out / "recovery.img")
+
+          src = targets[0].read_bytes()
+          if src[:8] != b"ANDROID!":
+              raise SystemExit("not an Android boot image")
+          ps = struct.unpack_from("<I", src, 36)[0]
+          ks = struct.unpack_from("<I", src, 8)[0]
+          rs = struct.unpack_from("<I", src, 16)[0]
+          if ps != 4096:
+              raise SystemExit(f"unexpected page size {ps}")
+          rs_start = ps + ((ks + ps - 1) // ps) * ps
+          old_ramdisk = src[rs_start:rs_start + rs]
+          if old_ramdisk[:2] != b"\x1f\x8b":
+              raise SystemExit("built ramdisk is not gzip")
+          cpio = gzip.decompress(old_ramdisk)
+
+          skip = {
+              "twres/fonts/wqy-microhei.ttf",
+              "vendor/lib64/libhidlbase.so",
+              "system/bin/7za",
+          }
+          kept = bytearray()
+          removed = []
+          i = 0
+          trailer = None
+          while True:
+              j = cpio.find(b"070701", i)
+              if j < 0:
+                  break
+              hdr = cpio[j:j + 110]
+              if len(hdr) < 110:
+                  break
+              filesize = int(hdr[54:62], 16)
+              namesize = int(hdr[94:102], 16)
+              name = cpio[j + 110:j + 110 + namesize - 1].decode("utf-8", "replace")
+              content_start = (j + 110 + namesize + 3) & ~3
+              end = (content_start + filesize + 3) & ~3
+              raw = cpio[j:end]
+              i = end
+              if name == "TRAILER!!!":
+                  trailer = raw
+                  break
+              if name in skip:
+                  removed.append(name)
+                  continue
+              kept += raw
+          if trailer is None:
+              raise SystemExit("cpio trailer not found")
+          kept += trailer
+          gz = gzip.compress(bytes(kept), compresslevel=9, mtime=0)
+          print("removed:", ", ".join(sorted(removed)))
+          print(f"ramdisk={len(gz)} bytes ({len(gz)/1048576:.2f} MiB)")
+          if len(gz) >= 41943040:
+              raise SystemExit("pruned ramdisk still too large")
+
+          rdtbo_size = struct.unpack_from("<I", src, 1632)[0]
+          rdtbo_off = struct.unpack_from("<Q", src, 1636)[0]
+          if rdtbo_off == 0:
+              rdtbo_off = rs_start + ((rs + ps - 1) // ps) * ps
+          dtb_size = struct.unpack_from("<I", src, 1648)[0]
+          dtbo = src[rdtbo_off:rdtbo_off + rdtbo_size]
+          dtb_off = rdtbo_off + ((rdtbo_size + ps - 1) // ps) * ps
+          dtb = src[dtb_off:dtb_off + dtb_size]
+          if len(dtbo) != rdtbo_size or len(dtb) != dtb_size:
+              raise SystemExit("dtbo/dtb extraction failed")
+
+          new_rd_off = ps + ((ks + ps - 1) // ps) * ps
+          new_dtbo_off = new_rd_off + ((len(gz) + ps - 1) // ps) * ps
+          new_dtb_off = new_dtbo_off + ((rdtbo_size + ps - 1) // ps) * ps
+          hdr = bytearray(src[:ps])
+          struct.pack_into("<I", hdr, 16, len(gz))
+          struct.pack_into("<Q", hdr, 1636, new_dtbo_off)
+          image = bytearray(hdr)
+          image += src[ps:ps + ks]
+          image += b"\0" * (new_rd_off - len(image))
+          image += gz
+          image += b"\0" * (new_dtbo_off - len(image))
+          image += dtbo
+          image += b"\0" * (new_dtb_off - len(image))
+          image += dtb
+          image += b"\0" * (((len(image) + ps - 1) // ps) * ps - len(image))
+          if len(image) < 134217728:
+              image += b"\0" * (134217728 - len(image))
+          if len(image) != 134217728:
+              raise SystemExit(f"unexpected image size {len(image)}")
+
+          (out / "ramdisk-recovery.img").write_bytes(gz)
+          for t in targets:
+              t.write_bytes(image)
+          print(f"repacked {len(targets)} image(s)")
+          PY
+
       - name: Verify output
         run: |
           out=aera/out/target/product/lmi
