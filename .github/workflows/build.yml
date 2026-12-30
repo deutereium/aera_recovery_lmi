@@ -105,13 +105,15 @@ jobs:
           print("Patched build/soong to forward GOGC/GOMEMLIMIT")
           m = Path("build/core/Makefile")
           ms = m.read_text()
-          old = "COMPRESSION_COMMAND := $(GZIP)\n"
-          new = "COMPRESSION_COMMAND := xz -9 --format=lzma\n"
-          if old in ms:
-              m.write_text(ms.replace(old, new, 1))
-              print("Patched ramdisk compression to LZMA")
-          elif new not in ms:
-              raise SystemExit("ramdisk compression patch target not found")
+          # The E404 lmi kernel's embedded config advertises LZMA, but the
+          # running kernel rejects it ("compression method lzma not configured").
+          # Keep the AOSP default gzip ramdisk for lmi.
+          lzma = "COMPRESSION_COMMAND := xz -9 --format=lzma\n"
+          if lzma in ms:
+              m.write_text(ms.replace(lzma, "COMPRESSION_COMMAND := $(GZIP)\n", 1))
+              print("Reverted ramdisk compression to gzip")
+          else:
+              print("Ramdisk compression already default gzip")
           PY
           set +e
           source build/envsetup.sh
@@ -142,8 +144,8 @@ jobs:
           img = (out / "recovery.img").read_bytes()
           rsize = struct.unpack_from("<I", img, 16)[0]
           print(f"ramdisk={len(rd)} header_ramdisk_size={rsize} magic={rd[:4].hex()}")
-          if not rd.startswith(b"\x5d\x00\x00"):
-              raise SystemExit("ramdisk is not LZMA")
+          if not rd.startswith(b"\x1f\x8b"):
+              raise SystemExit("ramdisk is not gzip")
           if len(rd) >= 41943040:
               raise SystemExit("ramdisk still too large")
           if rsize != len(rd):
